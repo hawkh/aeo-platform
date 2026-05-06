@@ -14,8 +14,10 @@ from slowapi.errors import RateLimitExceeded
 from prometheus_client import make_asgi_app
 from structlog import get_logger
 
-# Add shared module to path
-sys.path.insert(0, str(Path(__file__).parent.parent.parent / "shared"))
+# Add shared module to path using PYTHONPATH-compatible approach
+shared_path = str(Path(__file__).parent.parent.parent / "shared")
+if shared_path not in sys.path:
+    sys.path.insert(0, shared_path)
 
 from config import Settings
 from logging_config import configure_logging

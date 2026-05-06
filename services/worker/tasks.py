@@ -38,25 +38,21 @@ app.conf.update(
 )
 
 
-# Database engine for worker
-engine = create_async_engine(settings.database_url.replace("postgresql://", "postgresql+asyncpg://"))
+# Database engine for worker - settings-driven pool
+engine = create_async_engine(
+    settings.database_url.replace("postgresql://", "postgresql+asyncpg://"),
+    echo=settings.debug,
+    pool_size=settings.db_pool_size,
+    max_overflow=settings.db_max_overflow,
+    pool_timeout=settings.db_pool_timeout,
+    pool_recycle=settings.db_pool_recycle,
+)
 AsyncSessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 
-class DatabaseTask(Task):
-    """Task with database session management."""
-    _db_session = None
-    
-    @property
-    def db_session(self):
-        if self._db_session is None:
-            self._db_session = AsyncSessionLocal()
-        return self._db_session
-    
-    def after_return(self, *args, **kwargs):
-        if self._db_session is not None:
-            asyncio.run(self._db_session.close())
-            self._db_session = None
+def get_db_session():
+    """Create a new async session for each task execution."""
+    return AsyncSessionLocal()
 
 
 def get_llm_client(model: str):
@@ -150,12 +146,21 @@ def process_diagnostic(self, job_id: str, query: str, brand: str, models: List[s
     responses = []
     
     try:
+        # Get sync database session
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        
+        sync_engine = create_engine(
+            settings.database_url.replace("postgresql://", "postgresql+psycopg2://")
+        )
+        SessionLocal = sessionmaker(bind=sync_engine)
+        
         for model in models:
             try:
                 client = get_llm_client(model)
                 prompt = _build_diagnostic_prompt(query, brand)
                 
-                # Call LLM with retry
+                # Call LLM with retry (run async function in sync context)
                 llm_result = asyncio.run(
                     call_llm_with_retry(client, model, prompt)
                 )
@@ -196,15 +201,49 @@ def process_diagnostic(self, job_id: str, query: str, brand: str, models: List[s
         # Calculate aggregate results
         aggregate = _calculate_aggregate_results(results, query, brand)
         
-        # Update job with results
-        asyncio.run(_complete_job(job_id, aggregate, responses))
+        # Update job with results (sync session)
+        with SessionLocal() as session:
+            for resp in responses:
+                session.add(resp)
+            
+            session.execute(
+                update(DiagnosticJob)
+                .where(DiagnosticJob.id == job_id)
+                .values(
+                    status=JobStatus.COMPLETED,
+                    result=aggregate,
+                    completed_at=datetime.utcnow(),
+                    updated_at=datetime.utcnow(),
+                )
+            )
+            session.commit()
         
         logger.info("job.completed", job_id=job_id, num_results=len(results))
         return {"job_id": job_id, "status": "completed", "results": results}
         
     except Exception as e:
         logger.error("job.failed", job_id=job_id, error=str(e), exc_info=True)
-        asyncio.run(_fail_job(job_id, str(e)))
+        # Mark job as failed (sync session)
+        try:
+            from sqlalchemy import create_engine
+            from sqlalchemy.orm import sessionmaker
+            sync_engine = create_engine(
+                settings.database_url.replace("postgresql://", "postgresql+psycopg2://")
+            )
+            SessionLocal = sessionmaker(bind=sync_engine)
+            with SessionLocal() as session:
+                session.execute(
+                    update(DiagnosticJob)
+                    .where(DiagnosticJob.id == job_id)
+                    .values(
+                        status=JobStatus.FAILED,
+                        error=str(e),
+                        updated_at=datetime.utcnow(),
+                    )
+                )
+                session.commit()
+        except Exception as inner_e:
+            logger.error("job.failed_to_mark_failed", job_id=job_id, error=str(inner_e))
         raise
 
 

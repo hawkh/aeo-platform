@@ -17,6 +17,12 @@ class Settings(BaseSettings):
     
     # Database
     database_url: str = "postgresql://aeo_admin:dev_password@localhost:5432/aeo"
+
+    # Database pool settings (per-service, not per-worker)
+    db_pool_size: int = 5  # Each worker gets 5 connections (not 20)
+    db_max_overflow: int = 3
+    db_pool_timeout: int = 30
+    db_pool_recycle: int = 1800
     
     # Redis
     redis_url: str = "redis://localhost:6379/0"
